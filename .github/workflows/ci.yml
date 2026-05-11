@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "develop"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  # ─────────────────────────────────────────────
+  # Stage 1: Lint
+  # ─────────────────────────────────────────────
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install ruff
+      - run: ruff check src/ tests/
+      - run: ruff format --check src/ tests/
+
+  # ─────────────────────────────────────────────
+  # Stage 2: Test + Coverage
+  # ─────────────────────────────────────────────
+  test:
+    name: Test (pytest ≥80% coverage)
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: |
+          pytest tests/ \
+            --cov=src \
+            --cov-report=term-missing \
+            --cov-fail-under=80 \
+            -v
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: .coverage
+
+  # ─────────────────────────────────────────────
+  # Stage 3: Security
+  # ─────────────────────────────────────────────
+  security:
+    name: Security (bandit + pip-audit)
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install bandit pip-audit
+      - name: Static security scan
+        run: bandit -r src/ -ll
+      - name: Dependency vulnerability check
+        run: pip-audit -r requirements.txt
+
+  # ─────────────────────────────────────────────
+  # Stage 4: Schema Contract
+  # ─────────────────────────────────────────────
+  schema-contract:
+    name: Schema Contract Check
+    runs-on: ubuntu-latest
+    needs: lint
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install pydantic
+      - name: Export and validate schema
+        run: |
+          python - <<'EOF'
+          import json
+          from src.schema.canonical import CanonicalRecord
+          schema = CanonicalRecord.model_json_schema()
+          required = {"source", "ingested_at", "id", "title"}
+          missing = required - set(schema.get("required", []))
+          if missing:
+              raise SystemExit(f"Schema contract violated — missing required fields: {missing}")
+          print("Schema contract OK:", json.dumps(list(schema["required"])))
+          EOF
+
+  # ─────────────────────────────────────────────
+  # Stage 5: Build
+  # ─────────────────────────────────────────────
+  build:
+    name: Build (package check)
+    runs-on: ubuntu-latest
+    needs: [test, security, schema-contract]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Verify importability
+        run: |
+          python -c "
+          from src.schema.canonical import CanonicalRecord
+          from src.storage.db import init_db, write_records, source_stats
+          from src.connectors.base import BaseConnector
+          from src.connectors.api_connector import APIConnector
+          from src.connectors.file_connector import FileConnector
+          from src.connectors.db_connector import DBConnector
+          print('All modules import cleanly.')
+          "
+
+  # ─────────────────────────────────────────────
+  # Stage 6: Deploy (main only)
+  # ─────────────────────────────────────────────
+  deploy:
+    name: Deploy (Prefect + Streamlit)
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Deploy Prefect flow
+        env:
+          PREFECT_API_KEY: ${{ secrets.PREFECT_API_KEY }}
+          PREFECT_API_URL: ${{ secrets.PREFECT_API_URL }}
+        run: |
+          prefect deploy src/scheduler/flow.py:ingest_flow \
+            --name multi-source-ingest \
+            --pool default-agent-pool
+      - name: Notify deployment
+        run: echo "Deployed flow multi-source-ingest to Prefect Cloud."
